@@ -19,7 +19,7 @@ jobs:
               namespace = "com.banglish.keyboard"
               compileSdk = 34
               defaultConfig {
-                  applicationId = "com.banglish.keyboard"
+                  applicationId = "com.banglish.keyboard2"
                   minSdk = 24
                   targetSdk = 34
                   versionCode = 1
