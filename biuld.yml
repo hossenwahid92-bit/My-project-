@@ -1,0 +1,663 @@
+name: Build Banglish Keyboard APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p "$(dirname 'app/build.gradle.kts')"
+          cat > 'app/build.gradle.kts' <<'KT_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.banglish.keyboard"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.banglish.keyboard"
+                  minSdk = 24
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/AndroidManifest.xml')"
+          cat > 'app/src/main/AndroidManifest.xml' <<'KT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="বাংলিশ কিবোর্ড"
+                  android:icon="@android:drawable/ic_menu_edit"
+                  android:allowBackup="false">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity
+                      android:name=".VoiceActivity"
+                      android:exported="false"
+                      android:excludeFromRecents="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+                  <service
+                      android:name=".BanglishIME"
+                      android:label="বাংলিশ কিবোর্ড"
+                      android:permission="android.permission.BIND_INPUT_METHOD"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.view.InputMethod" />
+                      </intent-filter>
+                      <meta-data android:name="android.view.im" android:resource="@xml/method" />
+                  </service>
+              </application>
+          </manifest>
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/banglish/keyboard/BanglishIME.kt')"
+          cat > 'app/src/main/java/com/banglish/keyboard/BanglishIME.kt' <<'KT_EOF'
+          package com.banglish.keyboard
+
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.drawable.GradientDrawable
+          import android.inputmethodservice.InputMethodService
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.TypedValue
+          import android.view.Gravity
+          import android.view.KeyEvent
+          import android.view.MotionEvent
+          import android.view.View
+          import android.view.ViewGroup
+          import android.view.inputmethod.EditorInfo
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.FrameLayout
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class BanglishIME : InputMethodService() {
+
+              private enum class Mode { BANGLISH, BANGLA, ENGLISH }
+
+              private var mode = Mode.BANGLISH
+              private val buf = StringBuilder()   // Bengali letters of the word being typed (Banglish mode)
+              private var shift = false
+              private var symbols = false
+              private val handler = Handler(Looper.getMainLooper())
+
+              private lateinit var tabsBox: LinearLayout
+              private lateinit var preview: TextView
+              private lateinit var keysBox: LinearLayout
+              private lateinit var bottomBox: LinearLayout
+
+              private val cBg = 0xFF000000.toInt()
+              private val cKey = 0xFF2B2B2B.toInt()
+              private val cSpecial = 0xFF1B1B1B.toInt()
+              private val cGreen = 0xFF0B6B4F.toInt()
+              private val keyH = 50
+
+              // Probhat layout (same as Gboard "প্রভাত"): normal row + shift/long-press row
+              private val bn1 = "দূীরটএুিওপেো"
+              private val bn1s = "ধঊঈ\u09DCঠঐউইঔফৈৌ"
+              private val bn2 = "াসডতগহজকল"
+              private val bn2s = "অষঢথঘঃঝখং"
+              private val bn3 = "\u09DFশচআবনম"
+              private val bn3s = "য\u09DDছঋভণঙ"
+
+              private val punct = "।,.?!-:;'\""
+              private val marks = "ািীুূৃেৈোৌঁ\u09CD\u09BC"
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+              private fun line() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+              private fun lab(c: Char) = if (marks.indexOf(c) >= 0) "\u25CC$c" else c.toString()
+
+              override fun onCreateInputView(): View {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setBackgroundColor(cBg)
+                      setPadding(dp(3), dp(4), dp(3), dp(4))
+                  }
+                  tabsBox = line()
+                  preview = TextView(this).apply {
+                      setTextColor(0xFFB8C7CF.toInt())
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+                      gravity = Gravity.CENTER_VERTICAL
+                      setPadding(dp(8), 0, dp(8), 0)
+                      layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28))
+                  }
+                  keysBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  bottomBox = line()
+                  root.addView(tabsBox); root.addView(preview); root.addView(keysBox); root.addView(bottomBox)
+                  renderAll()
+                  return root
+              }
+
+              // ---------- key view ----------
+
+              private fun keyView(main: String, alt: String? = null, weight: Float = 1f, color: Int = cKey,
+                                  sizeSp: Float = 24f, heightDp: Int = keyH, onLong: (() -> Unit)? = null,
+                                  onClick: () -> Unit): FrameLayout {
+                  val f = FrameLayout(this)
+                  f.background = GradientDrawable().apply { cornerRadius = dp(6).toFloat(); setColor(color) }
+                  f.layoutParams = LinearLayout.LayoutParams(0, dp(heightDp), weight).apply { setMargins(dp(2), dp(3), dp(2), dp(3)) }
+                  f.isClickable = true
+                  val t = TextView(this).apply {
+                      text = main; setTextColor(Color.WHITE)
+                      setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp); gravity = Gravity.CENTER
+                  }
+                  f.addView(t, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                  if (alt != null) {
+                      val h = TextView(this).apply {
+                          text = alt; setTextColor(0xFF9E9E9E.toInt())
+                          setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f); setPadding(0, dp(2), dp(6), 0)
+                      }
+                      f.addView(h, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT,
+                          ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.END))
+                  }
+                  f.setOnClickListener { onClick() }
+                  if (onLong != null) f.setOnLongClickListener { onLong(); true }
+                  return f
+              }
+
+              private val repeatDel = object : Runnable {
+                  override fun run() { backspace(); handler.postDelayed(this, 60) }
+              }
+
+              private fun backKey(w: Float = 1.5f): View {
+                  val v = keyView("\u232B", null, w, cSpecial, 22f) {}
+                  v.setOnTouchListener { _, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> { backspace(); handler.postDelayed(repeatDel, 400) }
+                          MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> handler.removeCallbacks(repeatDel)
+                      }
+                      true
+                  }
+                  return v
+              }
+
+              private fun shiftKey(w: Float = 1.3f): View =
+                  keyView(if (shift) "\u2B06" else "\u21E7", null, w, if (shift) cGreen else cSpecial, 22f) {
+                      shift = !shift; renderKeys()
+                  }
+
+              // ---------- drawing ----------
+
+              private fun renderAll() { renderTabs(); renderKeys(); renderBottom(); updatePreview() }
+
+              private fun setMode(m: Mode) {
+                  flush()
+                  mode = m; shift = false; symbols = false
+                  renderAll()
+              }
+
+              private fun renderTabs() {
+                  tabsBox.removeAllViews()
+                  fun tab(label: String, m: Mode, w: Float) {
+                      tabsBox.addView(keyView(label, null, w, if (mode == m) cGreen else cSpecial, 16f, 34) { setMode(m) })
+                  }
+                  tab("বাংলিশ", Mode.BANGLISH, 1.5f)
+                  tab("বাংলা", Mode.BANGLA, 1f)
+                  tab("English", Mode.ENGLISH, 1f)
+                  tabsBox.addView(keyView("\uD83C\uDFA4", null, 0.8f, cSpecial, 18f, 34) { startVoice() })
+              }
+
+              private fun renderKeys() {
+                  keysBox.removeAllViews()
+                  when {
+                      symbols -> renderSymbols()
+                      mode == Mode.ENGLISH -> renderEnglish()
+                      else -> renderProbhat()
+                  }
+              }
+
+              private fun bnKey(m: Char, a: Char?): View {
+                  val shown = if (shift && a != null) a else m
+                  val hint = if (!shift && a != null) lab(a) else null
+                  return keyView(lab(shown), hint, onLong = if (a != null) ({ onBengaliChar(a) }) else null) { bnTap(shown) }
+              }
+
+              private fun renderProbhat() {
+                  val r1 = line(); for (i in bn1.indices) r1.addView(bnKey(bn1[i], bn1s[i]))
+                  val r2 = line(); for (i in bn2.indices) r2.addView(bnKey(bn2[i], bn2s[i]))
+                  val r3 = line()
+                  r3.addView(shiftKey())
+                  for (i in bn3.indices) r3.addView(bnKey(bn3[i], bn3s[i]))
+                  r3.addView(bnKey('\u09CD', null))
+                  r3.addView(bnKey('ৃ', 'ঁ'))
+                  r3.addView(backKey(1.3f))
+                  keysBox.addView(r1); keysBox.addView(r2); keysBox.addView(r3)
+              }
+
+              private fun renderEnglish() {
+                  fun show(c: Char) = if (shift) c.uppercaseChar().toString() else c.toString()
+                  fun enKey(c: Char, a: Char?): View = keyView(show(c), a?.toString(),
+                      onLong = if (a != null) ({ commitRaw(a.toString()) }) else null) { enTap(c) }
+                  val r1 = line(); val h1 = "1234567890"
+                  for ((i, c) in "qwertyuiop".withIndex()) r1.addView(enKey(c, h1[i]))
+                  val r2 = line(); val h2 = "@#&*-!?()"
+                  for ((i, c) in "asdfghjkl".withIndex()) r2.addView(enKey(c, h2[i]))
+                  val r3 = line(); val h3 = listOf('"', null, null, null, '\'', ':', '/')
+                  r3.addView(shiftKey(1.5f))
+                  for ((i, c) in "zxcvbnm".withIndex()) r3.addView(enKey(c, h3[i]))
+                  r3.addView(backKey(1.5f))
+                  keysBox.addView(r1); keysBox.addView(r2); keysBox.addView(r3)
+              }
+
+              private fun renderSymbols() {
+                  val bn = mode != Mode.ENGLISH
+                  fun row(s: String): LinearLayout {
+                      val l = line()
+                      for (c in s) l.addView(keyView(lab(c)) { symTap(c) })
+                      return l
+                  }
+                  keysBox.addView(row(if (bn) "১২৩৪৫৬৭৮৯০" else "1234567890"))
+                  keysBox.addView(row(if (bn) "@#৳%&-+()" else "@#$%&-+()"))
+                  val r3 = row("*\"':;!?/_")
+                  r3.addView(backKey(1.3f))
+                  keysBox.addView(r3)
+                  if (bn) keysBox.addView(row("ঞৎঁ=৺"))
+              }
+
+              private fun renderBottom() {
+                  bottomBox.removeAllViews()
+                  val bn = mode != Mode.ENGLISH
+                  val toggleLabel = if (symbols) (if (bn) "কখগ" else "ABC") else (if (bn) "?১২৩" else "?123")
+                  bottomBox.addView(keyView(toggleLabel, null, 1.5f, cSpecial, 17f) {
+                      symbols = !symbols; shift = false; renderKeys(); renderBottom()
+                  })
+                  bottomBox.addView(keyView("\uD83C\uDF10", null, 1f, cSpecial, 20f) {
+                      (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker()
+                  })
+                  bottomBox.addView(keyView(",", null, 1f, cKey, 24f) { symTap(',') })
+                  val spaceLabel = when (mode) {
+                      Mode.BANGLISH -> "\u25C2  বাংলিশ  \u25B8"
+                      Mode.BANGLA -> "\u25C2  প্রভাত  \u25B8"
+                      Mode.ENGLISH -> "\u25C2  English  \u25B8"
+                  }
+                  val sp = keyView(spaceLabel, null, 4f, cKey, 17f) { space() }
+                  bottomBox.addView(sp)
+                  bottomBox.addView(keyView(if (bn) "।" else ".", null, 1f, cKey, 24f) {
+                      if (bn) onBengaliChar('।') else symTap('.')
+                  })
+                  bottomBox.addView(keyView("\u21B5", null, 1.5f, cSpecial, 22f) { enter() })
+              }
+
+              private fun updatePreview() {
+                  if (!::preview.isInitialized) return
+                  if (mode != Mode.BANGLISH) { preview.visibility = View.GONE; return }
+                  preview.visibility = View.VISIBLE
+                  preview.text = if (buf.isEmpty()) "বাংলা লিখুন, বাংলিশ হয়ে যাবে"
+                  else buf.toString() + "  \u2192  " + Converter.convert(buf.toString())
+              }
+
+              // ---------- typing ----------
+
+              private fun startVoice() {
+                  flush()
+                  val i = Intent(this, VoiceActivity::class.java)
+                      .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      .putExtra("lang", if (mode == Mode.ENGLISH) "en-US" else "bn-BD")
+                      .putExtra("banglish", mode == Mode.BANGLISH)
+                  startActivity(i)
+              }
+
+              override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
+                  super.onStartInputView(info, restarting)
+                  val p = VoiceBridge.pending
+                  if (p != null) {
+                      VoiceBridge.pending = null
+                      currentInputConnection?.commitText(p, 1)
+                  }
+              }
+
+              private fun commitRaw(s: String) { flush(); currentInputConnection?.commitText(s, 1) }
+
+              private fun enTap(c: Char) {
+                  commitRaw((if (shift) c.uppercaseChar() else c).toString())
+                  if (shift) { shift = false; renderKeys() }
+              }
+
+              private fun bnTap(c: Char) {
+                  onBengaliChar(c)
+                  if (shift) { shift = false; renderKeys() }
+              }
+
+              private fun symTap(c: Char) {
+                  if (c == 'ঞ' || c == 'ৎ' || c == 'ঁ' || c == '৺') {
+                      if (mode == Mode.ENGLISH) commitRaw(c.toString()) else onBengaliChar(c)
+                      return
+                  }
+                  val s = if (mode == Mode.BANGLISH && c in '০'..'৯') (c - '০').toString() else c.toString()
+                  commitRaw(s)
+              }
+
+              private fun onBengaliChar(ch: Char) {
+                  val ic = currentInputConnection ?: return
+                  if (mode == Mode.BANGLA) { ic.commitText(ch.toString(), 1); return }
+                  if (punct.indexOf(ch) >= 0) {
+                      commitRaw(if (ch == '।') "." else ch.toString())
+                      return
+                  }
+                  buf.append(ch)
+                  ic.setComposingText(Converter.convert(buf.toString()), 1)
+                  updatePreview()
+              }
+
+              private fun flush() {
+                  if (buf.isNotEmpty()) { currentInputConnection?.finishComposingText(); buf.clear() }
+                  updatePreview()
+              }
+
+              private fun space() { flush(); currentInputConnection?.commitText(" ", 1) }
+
+              private fun backspace() {
+                  val ic = currentInputConnection ?: return
+                  if (buf.isNotEmpty()) {
+                      buf.deleteCharAt(buf.length - 1)
+                      if (buf.isEmpty()) { ic.setComposingText("", 1); ic.finishComposingText() }
+                      else ic.setComposingText(Converter.convert(buf.toString()), 1)
+                      updatePreview()
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_DEL)
+                  }
+              }
+
+              private fun enter() {
+                  flush()
+                  val ei = currentInputEditorInfo
+                  val opts = ei?.imeOptions ?: 0
+                  val action = opts and EditorInfo.IME_MASK_ACTION
+                  val noAction = (opts and EditorInfo.IME_FLAG_NO_ENTER_ACTION) != 0
+                  if (!noAction && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
+                      currentInputConnection?.performEditorAction(action)
+                  } else {
+                      sendDownUpKeyEvents(KeyEvent.KEYCODE_ENTER)
+                  }
+              }
+
+              override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+                  super.onStartInput(attribute, restarting)
+                  buf.clear()
+                  updatePreview()
+              }
+
+              override fun onFinishInput() {
+                  currentInputConnection?.finishComposingText()
+                  buf.clear()
+                  handler.removeCallbacks(repeatDel)
+                  super.onFinishInput()
+              }
+
+              override fun onUpdateSelection(oldSelStart: Int, oldSelEnd: Int, newSelStart: Int,
+                                             newSelEnd: Int, candidatesStart: Int, candidatesEnd: Int) {
+                  super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
+                  if (buf.isNotEmpty() && (candidatesStart == -1 || newSelStart != candidatesEnd)) {
+                      buf.clear()
+                      updatePreview()
+                  }
+              }
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/banglish/keyboard/Converter.kt')"
+          cat > 'app/src/main/java/com/banglish/keyboard/Converter.kt' <<'KT_EOF'
+          package com.banglish.keyboard
+
+          /** Bengali script -> Banglish (Roman) converter. Same rules as the web app. */
+          object Converter {
+              private val C = mapOf(
+                  'ক' to "k", 'খ' to "kh", 'গ' to "g", 'ঘ' to "gh", 'ঙ' to "ng",
+                  'চ' to "ch", 'ছ' to "chh", 'জ' to "j", 'ঝ' to "jh", 'ঞ' to "n",
+                  'ট' to "t", 'ঠ' to "th", 'ড' to "d", 'ঢ' to "dh", 'ণ' to "n",
+                  'ত' to "t", 'থ' to "th", 'দ' to "d", 'ধ' to "dh", 'ন' to "n",
+                  'প' to "p", 'ফ' to "f", 'ব' to "b", 'ভ' to "bh", 'ম' to "m",
+                  'য' to "j", 'র' to "r", 'ল' to "l", 'শ' to "sh", 'ষ' to "sh",
+                  'স' to "s", 'হ' to "h", '\u09DC' to "r", '\u09DD' to "rh",
+                  '\u09DF' to "y", 'ৎ' to "t"
+              )
+              private val V = mapOf(
+                  'অ' to "o", 'আ' to "a", 'ই' to "i", 'ঈ' to "i", 'উ' to "u", 'ঊ' to "u",
+                  'ঋ' to "ri", 'এ' to "e", 'ঐ' to "oi", 'ও' to "o", 'ঔ' to "ou"
+              )
+              private val S = mapOf(
+                  'া' to "a", 'ি' to "i", 'ী' to "i", 'ু' to "u", 'ূ' to "u", 'ৃ' to "ri",
+                  'ে' to "e", 'ৈ' to "oi", 'ো' to "o", 'ৌ' to "ou"
+              )
+              private val M = mapOf('ং' to "ng", 'ঃ' to "h", 'ঁ' to "n")
+              private const val HALANT = '\u09CD'
+
+              private class U(val t: Char, val r: String, val s: String? = null,
+                              val h: Boolean = false, val conj: Boolean = false)
+
+              fun convert(text: String): String {
+                  val out = StringBuilder()
+                  val run = StringBuilder()
+                  for (ch in text) {
+                      if (ch in '\u0980'..'\u09FF') run.append(ch)
+                      else {
+                          if (run.isNotEmpty()) { out.append(word(run.toString())); run.clear() }
+                          out.append(ch)
+                      }
+                  }
+                  if (run.isNotEmpty()) out.append(word(run.toString()))
+                  return out.toString()
+              }
+
+              private fun word(w0: String): String {
+                  val w = w0.replace("ড\u09BC", "\u09DC").replace("ঢ\u09BC", "\u09DD").replace("য\u09BC", "\u09DF")
+                  val u = ArrayList<U>()
+                  var i = 0
+                  while (i < w.length) {
+                      val c = w[i]
+                      val vv = V[c]
+                      if (vv != null) { u.add(U('v', vv)); i++; continue }
+                      val cc = C[c]
+                      if (cc != null) {
+                          var r = cc
+                          var conj = false
+                          i++
+                          while (i + 1 < w.length && w[i] == HALANT && C.containsKey(w[i + 1])) {
+                              r += when (val n = w[i + 1]) { 'ব' -> ""; 'য' -> "y"; else -> C[n]!! }
+                              conj = true
+                              i += 2
+                          }
+                          if (r == "ksh") r = "kkh"
+                          if (r == "jn") r = "gg"
+                          var h = false
+                          if (i < w.length && w[i] == HALANT) { h = true; i++ }
+                          var s: String? = null
+                          if (i < w.length) { S[w[i]]?.let { s = it; i++ } }
+                          u.add(U('c', r, s, h, conj))
+                          continue
+                      }
+                      val m = M[c]
+                      if (m != null) { u.add(U('m', m)); i++; continue }
+                      if (c in '০'..'৯') { u.add(U('x', (c - '০').toString())); i++; continue }
+                      val sv = S[c]
+                      if (sv != null) { u.add(U('m', sv)); i++; continue }
+                      i++
+                  }
+                  val out = StringBuilder()
+                  for (k in u.indices) {
+                      val x = u[k]
+                      if (x.t != 'c') { out.append(x.r); continue }
+                      out.append(x.r)
+                      if (x.s != null) { out.append(x.s); continue }
+                      if (x.h) continue
+                      val nx = u.getOrNull(k + 1) ?: continue
+                      if (nx.t != 'c') { if (nx.t != 'x') out.append('o'); continue }
+                      val nextFinalPlain = (k + 1 == u.size - 1) && nx.s == null && !nx.h
+                      if (x.conj && x.r.endsWith("y")) { out.append('a'); continue }
+                      if (k == 0 || x.conj || nextFinalPlain) out.append('o')
+                  }
+                  return out.toString()
+              }
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/banglish/keyboard/MainActivity.kt')"
+          cat > 'app/src/main/java/com/banglish/keyboard/MainActivity.kt' <<'KT_EOF'
+          package com.banglish.keyboard
+
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.inputmethod.InputMethodManager
+          import android.widget.Button
+          import android.widget.EditText
+          import android.widget.LinearLayout
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val d = resources.displayMetrics.density
+                  val pad = (20 * d).toInt()
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+                  root.addView(TextView(this).apply {
+                      text = "বাংলিশ কিবোর্ড\n\n১) নিচের প্রথম বোতাম চেপে \"বাংলিশ কিবোর্ড\" চালু করুন।\n২) দ্বিতীয় বোতাম চেপে এটি বেছে নিন।\n৩) কিবোর্ডের উপরে তিনটি ট্যাব: বাংলিশ (বাংলা লিখলে বাংলিশ হয়), বাংলা, English।\n"
+                      textSize = 17f
+                  })
+                  root.addView(Button(this).apply {
+                      text = "১) কিবোর্ড চালু করুন"
+                      setOnClickListener { startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)) }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "২) কিবোর্ড বেছে নিন"
+                      setOnClickListener { (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).showInputMethodPicker() }
+                  })
+                  root.addView(EditText(this).apply { hint = "এখানে চেষ্টা করে দেখুন" })
+                  setContentView(root)
+              }
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/java/com/banglish/keyboard/VoiceActivity.kt')"
+          cat > 'app/src/main/java/com/banglish/keyboard/VoiceActivity.kt' <<'KT_EOF'
+          package com.banglish.keyboard
+
+          import android.app.Activity
+          import android.content.ActivityNotFoundException
+          import android.content.Intent
+          import android.os.Bundle
+          import android.speech.RecognizerIntent
+          import android.widget.Toast
+
+          /** Holds the text the voice screen recognised until the keyboard can type it. */
+          object VoiceBridge {
+              @Volatile var pending: String? = null
+          }
+
+          /** Invisible screen that opens the phone's speech recognizer and hands the result back. */
+          class VoiceActivity : Activity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (savedInstanceState != null) return
+                  val lang = intent.getStringExtra("lang") ?: "bn-BD"
+                  val i = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, lang)
+                      putExtra(RecognizerIntent.EXTRA_PROMPT, if (lang.startsWith("bn")) "বাংলায় বলুন" else "Speak now")
+                  }
+                  try {
+                      startActivityForResult(i, 1)
+                  } catch (e: ActivityNotFoundException) {
+                      Toast.makeText(this, "ভয়েস সার্ভিস পাওয়া যায়নি (Google অ্যাপ লাগবে)", Toast.LENGTH_LONG).show()
+                      finish()
+                  }
+              }
+
+              @Deprecated("Deprecated in Java")
+              override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+                  super.onActivityResult(requestCode, resultCode, data)
+                  if (resultCode == RESULT_OK) {
+                      val t = data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()
+                      if (!t.isNullOrBlank()) {
+                          VoiceBridge.pending = if (intent.getBooleanExtra("banglish", false)) Converter.convert(t) else t
+                      }
+                  }
+                  finish()
+              }
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'app/src/main/res/xml/method.xml')"
+          cat > 'app/src/main/res/xml/method.xml' <<'KT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <input-method xmlns:android="http://schemas.android.com/apk/res/android"
+              android:settingsActivity="com.banglish.keyboard.MainActivity" />
+          KT_EOF
+          mkdir -p "$(dirname 'build.gradle.kts')"
+          cat > 'build.gradle.kts' <<'KT_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          KT_EOF
+          mkdir -p "$(dirname 'gradle.properties')"
+          cat > 'gradle.properties' <<'KT_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          kotlin.code.style=official
+          KT_EOF
+          mkdir -p "$(dirname 'gradle/wrapper/gradle-wrapper.properties')"
+          cat > 'gradle/wrapper/gradle-wrapper.properties' <<'KT_EOF'
+          distributionBase=GRADLE_USER_HOME
+          distributionPath=wrapper/dists
+          distributionUrl=https\://services.gradle.org/distributions/gradle-8.7-bin.zip
+          zipStoreBase=GRADLE_USER_HOME
+          zipStorePath=wrapper/dists
+          KT_EOF
+          mkdir -p "$(dirname 'settings.gradle.kts')"
+          cat > 'settings.gradle.kts' <<'KT_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BanglishKeyboard"
+          include(":app")
+          KT_EOF
+      - name: Apply app icon
+        run: |
+          ICON=$(ls icon.png icon.jpg icon.jpeg icon.webp 2>/dev/null | head -1)
+          if [ -n "$ICON" ]; then
+            sudo apt-get install -y imagemagick > /dev/null
+            IM=$(command -v magick || command -v convert)
+            for s in mdpi:48 hdpi:72 xhdpi:96 xxhdpi:144 xxxhdpi:192; do
+              d=${s%%:*}; px=${s##*:}
+              mkdir -p app/src/main/res/mipmap-$d
+              $IM "$ICON" -resize ${px}x${px}^ -gravity center -extent ${px}x${px} app/src/main/res/mipmap-$d/ic_launcher.png
+            done
+            sed -i 's|@android:drawable/ic_menu_edit|@mipmap/ic_launcher|' app/src/main/AndroidManifest.xml
+            echo "Icon applied from $ICON"
+          else
+            echo "No icon.png found, using default icon"
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BanglishKeyboard-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
